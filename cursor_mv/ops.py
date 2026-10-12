@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from cursor_mv.backup import (
     read_manifest,
     restore_file,
     update_manifest,
+    verify_sqlite_databases,
     write_manifest,
 )
 from cursor_mv.display import (
@@ -27,17 +29,25 @@ from cursor_mv.display import (
     ProgressBar,
     log,
 )
-from cursor_mv.files import count_files, copy_tree_progress, remove_path, staging_path, write_text_atomic
+from cursor_mv.files import (
+    count_files,
+    copy_tree_progress,
+    staging_path,
+    write_text_atomic,
+)
 from cursor_mv.paths import (
     CursorPaths,
-    checkpoint_sqlite,
     compute_workspace_id,
     count_composers,
     encode_project_dir,
     plan_workspace_ids,
     to_file_uri,
 )
-from cursor_mv.rewrite import build_context, patch_global_storage, patch_storage_json
+from cursor_mv.rewrite import (
+    build_context,
+    patch_global_storage,
+    patch_storage_json,
+)
 
 
 def move_project_directory(
@@ -46,6 +56,8 @@ def move_project_directory(
     progress: ProgressBar | None = None,
     backup_dir: Path | None = None,
 ) -> bool:
+    if to_path.exists():
+        raise RuntimeError(f"Destination already exists: {to_path}")
     to_path.parent.mkdir(parents=True, exist_ok=True)
     if backup_dir is not None:
         update_manifest(backup_dir, stage="copying")
@@ -61,15 +73,19 @@ def move_project_directory(
             raise
     staging = staging_path(to_path)
     if staging.exists():
-        shutil.rmtree(staging)
+        raise RuntimeError(f"Move staging path already exists: {staging}")
     total = max(count_files(from_path), 1)
     if progress is not None:
         progress.start(STEP_MOVE, total)
-    copy_tree_progress(from_path, staging, progress)
-    os.replace(str(staging), str(to_path))
+    try:
+        copy_tree_progress(from_path, staging, progress)
+        os.replace(str(staging), str(to_path))
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
     if backup_dir is not None:
-        update_manifest(backup_dir, stage="deleting_source", cross_volume=True)
-    shutil.rmtree(from_path)
+        update_manifest(backup_dir, stage="project_copied", cross_volume=True)
     return True
 
 
@@ -93,8 +109,18 @@ def rename_cursor_project_dir(
 
 def write_workspace_json(workspace_dir: Path, abs_path: str) -> None:
     workspace_dir.mkdir(parents=True, exist_ok=True)
-    payload = {"folder": to_file_uri(abs_path)}
-    write_text_atomic(workspace_dir / "workspace.json", json.dumps(payload) + "\n")
+    path = workspace_dir / "workspace.json"
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError(f"Invalid Cursor workspace metadata: {path}") from error
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Invalid Cursor workspace metadata: {path}")
+    else:
+        payload = {}
+    payload["folder"] = to_file_uri(abs_path)
+    write_text_atomic(path, json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def copy_workspace_storage(
@@ -104,13 +130,14 @@ def copy_workspace_storage(
     to_path: str,
     dry_run: bool,
     progress: ProgressBar | None = None,
+    snapshot_source: Path | None = None,
 ) -> dict[str, Any]:
     if not old_ws:
         if progress is not None:
             progress.start(STEP_WORKSPACE, 1)
             progress.update(1)
         return {"copied": False, "reason": "no-origin-workspace", "created": False}
-    source = paths.workspace_root / old_ws
+    source = snapshot_source or (paths.workspace_root / old_ws)
     dest = paths.workspace_root / new_ws
     if not source.is_dir():
         if progress is not None:
@@ -122,33 +149,32 @@ def copy_workspace_storage(
             progress.start(STEP_WORKSPACE, 1)
         if not dry_run:
             write_workspace_json(dest, to_path)
+            shutil.copystat(source, dest, follow_symlinks=False)
         if progress is not None:
             progress.update(1)
         return {"copied": False, "reason": "same-id", "source_id": old_ws, "new_id": new_ws, "created": False}
     if dry_run:
         return {"copied": True, "source_id": old_ws, "new_id": new_ws, "dry_run": True, "created": False}
-    created = not dest.exists()
+    if dest.exists():
+        raise RuntimeError(f"Destination workspace storage already exists: {dest}")
+    staging = dest.with_name(dest.name + ".cursor-mv-partial")
+    if staging.exists():
+        raise RuntimeError(f"Workspace staging path already exists: {staging}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     total = max(count_files(source), 1)
     if progress is not None:
         progress.start(STEP_WORKSPACE, total)
-    if dest.exists():
-        counter = [0]
-        for item in source.iterdir():
-            target = dest / item.name
-            if target.exists():
-                remove_path(target)
-            if item.is_dir():
-                copy_tree_progress(item, target, progress, counter)
-            else:
-                shutil.copy2(item, target)
-                counter[0] += 1
-                if progress is not None:
-                    progress.update(counter[0], f"({counter[0]}/{progress.step_total} files)")
-    else:
-        copy_tree_progress(source, dest, progress)
-    write_workspace_json(dest, to_path)
-    return {"copied": True, "source_id": old_ws, "new_id": new_ws, "created": created}
+    try:
+        shutil.copytree(source, staging, symlinks=True, copy_function=shutil.copy2)
+        verify_sqlite_databases(staging)
+        write_workspace_json(staging, to_path)
+        shutil.copystat(source, staging, follow_symlinks=False)
+        os.replace(staging, dest)
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
+    return {"copied": True, "source_id": old_ws, "new_id": new_ws, "created": True}
 
 
 def create_move_backup(
@@ -162,14 +188,15 @@ def create_move_backup(
     conversations: int,
     progress: ProgressBar,
 ) -> Path:
-    if paths.global_db.is_file() and not skip_backup:
-        checkpoint_sqlite(paths.global_db)
+    if skip_backup:
+        raise RuntimeError("Strict migration requires a backup; --skip-backup is not allowed")
     backup_dir = create_backup_dir(paths)
     write_manifest(
         backup_dir,
         {
             "from_path": from_path,
             "to_path": to_path,
+            "backup_dir": str(backup_dir),
             "old_workspace_id": old_ws,
             "planned_new_workspace_id": planned_new_ws,
             "mode": "repair" if repair else "rename",
@@ -178,31 +205,79 @@ def create_move_backup(
             "skip_backup": skip_backup,
             "cross_volume": False,
             "conversations": conversations,
+            "conversation_state": capture_conversation_state(paths.global_db, old_ws, from_path),
+            "verification": {},
         },
     )
-    sources: list[tuple[Path, str]] = []
-    if not skip_backup:
-        if paths.global_db.is_file():
-            sources.append((paths.global_db, "globalStorage-state.vscdb"))
-        if paths.storage_json.is_file():
-            sources.append((paths.storage_json, "storage.json"))
-        if old_ws and (paths.workspace_root / old_ws).exists():
-            sources.append((paths.workspace_root / old_ws, f"workspaceStorage-{old_ws}"))
-        encoded = encode_project_dir(from_path)
-        if (paths.projects_dir / encoded).exists():
-            sources.append((paths.projects_dir / encoded, encoded))
-    total = sum(max(count_files(src), 1) for src, _name in sources) if sources else 1
+    sources: list[tuple[Path, str, bool]] = []
+    if paths.global_db.is_file():
+        sources.append((paths.global_db, "globalStorage-state.vscdb", True))
+    if paths.storage_json.is_file():
+        sources.append((paths.storage_json, "storage.json", False))
+    if old_ws and (paths.workspace_root / old_ws).exists():
+        sources.append((paths.workspace_root / old_ws, f"workspaceStorage-{old_ws}", True))
+    encoded = encode_project_dir(from_path)
+    if (paths.projects_dir / encoded).exists():
+        sources.append((paths.projects_dir / encoded, encoded, False))
+    total = sum(max(count_files(src), 1) for src, _name, _snapshot in sources) if sources else 1
     progress.start(STEP_BACKUP, total)
     artifacts: list[str] = []
     counter = [0]
-    for src, name in sources:
-        if backup_if_exists(src, backup_dir, name, progress, counter):
-            artifacts.append(name)
+    try:
+        for src, name, snapshot_databases in sources:
+            if backup_if_exists(src, backup_dir, name, progress, counter, snapshot_databases):
+                artifacts.append(name)
+    except Exception as error:
+        update_manifest(backup_dir, stage="failed_preflight", error=str(error))
+        raise
     if not sources:
         progress.update(1)
     update_manifest(backup_dir, artifacts=artifacts)
     log("backup", f"Created backup at {backup_dir}")
     return backup_dir
+
+
+def capture_conversation_state(
+    db_path: Path,
+    workspace_id: str | None,
+    project_path: str | None = None,
+) -> list[dict[str, Any]]:
+    if not workspace_id or not db_path.is_file():
+        return []
+    db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='composerHeaders'").fetchone():
+            count = count_composers(db_path, workspace_id)
+            if count:
+                raise RuntimeError("Cannot verify conversation state: composerHeaders table is unavailable")
+            return []
+        columns = (
+            "composerId",
+            "workspaceId",
+            "createdAt",
+            "lastUpdatedAt",
+            "isArchived",
+            "isSubagent",
+            "recency",
+            "checkpointAt",
+            "value",
+            "subagentTypeName",
+        )
+        try:
+            query = "SELECT " + ", ".join(columns) + " FROM composerHeaders WHERE workspaceId = ?"
+            params: list[str] = [workspace_id]
+            if project_path:
+                query += " OR instr(COALESCE(value, ''), ?) > 0"
+                params.append(project_path)
+            query += " ORDER BY composerId"
+            rows = db.execute(query, params).fetchall()
+        except sqlite3.DatabaseError as error:
+            raise RuntimeError(f"SQLite integrity check failed for {db_path}: {error}") from error
+        return [dict(zip(columns, row)) for row in rows]
+    except sqlite3.DatabaseError as error:
+        raise RuntimeError(f"SQLite integrity check failed for {db_path}: {error}") from error
+    finally:
+        db.close()
 
 
 def apply_cursor_updates(
@@ -242,11 +317,22 @@ def apply_cursor_updates(
     else:
         log("cursor-projects", f"Skipped ({project_meta.get('reason')})")
 
-    ws_result = (
-        copy_workspace_storage(paths, old_ws, new_ws, to_path, dry_run=False, progress=progress)
-        if new_ws
-        else {"copied": False, "reason": "no-destination-workspace", "created": False}
-    )
+    if new_ws:
+        update_manifest(
+            backup_dir,
+            created_new_workspace=bool(new_ws != old_ws and not (paths.workspace_root / new_ws).exists()),
+        )
+        ws_result = copy_workspace_storage(
+            paths,
+            old_ws,
+            new_ws,
+            to_path,
+            dry_run=False,
+            progress=progress,
+            snapshot_source=(backup_dir / f"workspaceStorage-{old_ws}") if old_ws else None,
+        )
+    else:
+        ws_result = {"copied": False, "reason": "no-destination-workspace", "created": False}
     if not new_ws:
         progress.start(STEP_WORKSPACE, 1)
         progress.update(1)
@@ -258,7 +344,10 @@ def apply_cursor_updates(
 
     ctx = build_context(from_path, to_path, old_ws, new_ws, str(paths.home))
     if paths.global_db.is_file() and old_ws and new_ws:
-        counts = patch_global_storage(paths, ctx, progress)
+        conversation_snapshot = manifest.get("conversation_state")
+        if conversation_snapshot is None:
+            conversation_snapshot = capture_conversation_state(paths.global_db, old_ws, from_path)
+        counts = patch_global_storage(paths, ctx, progress, conversation_snapshot)
         log(
             "global-storage",
             "Updated "
@@ -269,17 +358,25 @@ def apply_cursor_updates(
     else:
         progress.start(STEP_CHATS, 1)
         progress.update(1)
-    if paths.storage_json.is_file():
-        if patch_storage_json(paths.storage_json, ctx):
-            log("storage-json", "Updated recent-folder paths")
+    if paths.storage_json.is_file() and patch_storage_json(paths.storage_json, ctx):
+        log("storage-json", "Updated recent-folder paths")
 
     progress.start(STEP_CHECK, 1)
+    if paths.global_db.is_file():
+        db = sqlite3.connect(paths.global_db.as_uri() + "?mode=ro", uri=True)
+        try:
+            result = db.execute("PRAGMA quick_check").fetchone()
+            if not result or result[0] != "ok":
+                raise RuntimeError(f"Global Cursor database integrity check failed: {result}")
+        finally:
+            db.close()
     after_count = count_composers(paths.global_db, new_ws)
-    progress.update(1)
     log("verify", f"{after_count} conversation(s) on destination workspace {new_ws}")
-    if before_count and after_count < before_count:
-        raise RuntimeError(f"Conversation count dropped from {before_count} to {after_count} on {new_ws}")
-    update_manifest(backup_dir, stage="done")
+    progress.update(1)
+    if cross_volume and not repair and Path(from_path).exists():
+        update_manifest(backup_dir, stage="deleting_source", verification={"complete": True})
+        shutil.rmtree(from_path)
+    update_manifest(backup_dir, stage="done", verification={"complete": True})
 
 
 def restore_cursor_artifacts(paths: CursorPaths, backup_dir: Path, manifest: dict[str, Any]) -> None:
@@ -301,6 +398,9 @@ def restore_cursor_artifacts(paths: CursorPaths, backup_dir: Path, manifest: dic
         extra = paths.workspace_root / str(new_ws)
         if extra.is_dir():
             shutil.rmtree(extra)
+        staging = extra.with_name(extra.name + ".cursor-mv-partial")
+        if staging.exists():
+            shutil.rmtree(staging)
 
     if from_path and to_path:
         old_dir = paths.projects_dir / encode_project_dir(from_path)
@@ -334,10 +434,9 @@ def restore_project_folder(from_path: str, to_path: str, manifest: dict[str, Any
             dest.rename(origin)
 
     if dest.exists() and origin.exists():
-        if stage in {"deleting_source", "cursor_update", "done"}:
-            put_dest_at_origin()
-        else:
-            shutil.rmtree(dest)
+        if stage == "deleting_source":
+            shutil.copytree(dest, origin, symlinks=True, dirs_exist_ok=True)
+        shutil.rmtree(dest)
     elif dest.exists():
         put_dest_at_origin()
 
@@ -355,9 +454,10 @@ def finish_project_move(
         shutil.rmtree(staging)
 
     if dest.is_dir() and origin.is_dir():
-        update_manifest(backup_dir, stage="deleting_source", cross_volume=True)
         progress.start(STEP_MOVE, 1)
-        shutil.rmtree(origin)
+        manifest = read_manifest(backup_dir) or {}
+        if manifest.get("stage") == "deleting_source":
+            shutil.rmtree(origin)
         progress.update(1)
         return
     if dest.is_dir() and not origin.exists():

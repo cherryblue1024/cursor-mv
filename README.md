@@ -106,10 +106,10 @@ Neither command needs `--from` or `--to`. If more than one unfinished move is re
 
 By default it writes a backup first, then:
 
-1. Moves the project folder from `--from` to `--to`. Across volumes it copies into a staging folder, replaces the destination, then removes the original, so the folder birthtime may change.
+1. Moves the project folder from `--from` to `--to`. Across volumes it copies into a staging folder. The original stays in place until Cursor's records have been updated, then it is removed. The folder birthtime may change.
 2. Renames the path-encoded project directory under `~/.cursor/projects/` (this holds agent transcripts).
 3. Copies the matching workspace under `~/Library/Application Support/Cursor/User/workspaceStorage/` to the new workspace id and rewrites `workspace.json`.
-4. Rewrites the global database `globalStorage/state.vscdb`: composer headers, ItemTable rows, and conversation blobs that store the path or workspace id.
+4. Rewrites the global database `globalStorage/state.vscdb`: composer headers, ItemTable rows, and conversation blobs that store the path or workspace id. Conversation IDs and each conversation's Archived state are checked before the database transaction commits.
 5. Rewrites recent-folder paths in `globalStorage/storage.json`.
 
 Path replacement matches the full path. Renaming `/tmp/code/A` to `/tmp/code/BBB` does not touch `/tmp/code/A-other`.
@@ -126,7 +126,9 @@ List every backup, its stage, and the size of each file or folder:
 cursor-mv --backups
 ```
 
-`--skip-backup` still writes a manifest, but it does not copy Cursor data. After chats have been rewritten, `--restore` cannot put the database back, and `--continue` cannot safely resume a half-rewritten database.
+The project folder and Cursor data are copied normally. SQLite files are backed up with SQLite's online backup API so committed WAL data is included. The workspace database copies receive a SQLite integrity check. Other files use standard file copying; the tool does not hash every file or duplicate the whole project as a backup.
+
+`--skip-backup` remains accepted for command-line compatibility, but a real move rejects it. A backup is needed to restore Cursor's records if an update stops midway. The process check uses the standard `pgrep` command; the script does not use macOS-specific system APIs.
 
 ## Tests
 

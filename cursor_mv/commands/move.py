@@ -30,6 +30,8 @@ def run_rename(options: argparse.Namespace) -> int:
 
     if cursor_is_running():
         raise RuntimeError("Cursor is still running. Quit Cursor completely, then run this command again.")
+    if skip_backup and not dry_run:
+        raise RuntimeError("Strict migration requires a backup; --skip-backup is not allowed")
     if not dry_run:
         refuse_if_unfinished(paths)
 
@@ -41,6 +43,13 @@ def run_rename(options: argparse.Namespace) -> int:
         dest_exists=dest.is_dir(),
         cross_volume=False,
     )
+    if old_ws and planned_new_ws and old_ws != planned_new_ws:
+        workspace_dest = paths.workspace_root / planned_new_ws
+        if workspace_dest.exists():
+            raise RuntimeError(f"Destination workspace storage already exists: {workspace_dest}")
+    project_stage = dest.parent / f".{dest.name}.cursor-mv-partial"
+    if project_stage.exists() and not dry_run:
+        raise RuntimeError(f"Move staging path already exists: {project_stage}")
     before_count = count_composers(paths.global_db, old_ws)
     log("plan", f"{from_path} -> {to_path}")
     log("discover", f"origin workspace {old_ws or 'none'}; planned destination {planned_new_ws or 'unknown'}")

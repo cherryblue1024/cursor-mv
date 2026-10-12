@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import cursor_mv as cr
+from cursor_mv.backup import sqlite_snapshot
 
 
 def write_json(path: Path, payload: object) -> None:
@@ -81,7 +82,11 @@ class CursorMvTest(unittest.TestCase):
         ws_dir = self.user_dir / "workspaceStorage" / workspace_id
         ws_dir.mkdir()
         write_json(ws_dir / "workspace.json", {"folder": cr.to_file_uri(str(folder))})
-        (ws_dir / "state.vscdb").write_bytes(b"workspace-db")
+        workspace_db = sqlite3.connect(str(ws_dir / "state.vscdb"))
+        workspace_db.execute("CREATE TABLE workspace_state (key TEXT PRIMARY KEY, value TEXT)")
+        workspace_db.execute("INSERT INTO workspace_state VALUES ('editor', 'preserve')")
+        workspace_db.commit()
+        workspace_db.close()
         project_meta = self.projects_dir / cr.encode_project_dir(str(folder))
         (project_meta / "agent-transcripts").mkdir(parents=True)
         (project_meta / "agent-transcripts" / "chat.jsonl").write_text("{}\n", encoding="utf-8")
@@ -231,7 +236,7 @@ class CursorMvTest(unittest.TestCase):
         projects = json.loads(
             db.execute("SELECT value FROM ItemTable WHERE key = 'glass.localAgentProjects.v1'").fetchone()[0]
         )
-        self.assertEqual(projects[0]["name"], "BBB")
+        self.assertEqual(projects[0]["name"], "A")
         self.assertEqual(projects[0]["workspace"]["id"], new_ws)
         self.assertEqual(projects[0]["workspace"]["uri"]["fsPath"], str(dest))
         self.assertEqual(projects[1]["name"], "Custom Title")
@@ -253,6 +258,89 @@ class CursorMvTest(unittest.TestCase):
         storage = json.loads((self.user_dir / "globalStorage" / "storage.json").read_text())
         self.assertEqual(storage["backupWorkspaces"]["folders"][0]["folderUri"], cr.to_file_uri(str(dest)))
         self.assertEqual(cr.count_composers(self.user_dir / "globalStorage" / "state.vscdb", new_ws), 1)
+
+    def test_archive_and_conversation_state_are_preserved_per_chat(self) -> None:
+        folder, old_ws, main_id = self.seed_project("A")
+        archived_id = "22222222-2222-2222-2222-222222222222"
+        subagent_id = "33333333-3333-3333-3333-333333333333"
+        db_path = self.user_dir / "globalStorage" / "state.vscdb"
+        db = sqlite3.connect(str(db_path))
+        db.execute(
+            "UPDATE composerHeaders SET createdAt=10,lastUpdatedAt=20,isArchived=0,isSubagent=0,recency=30,checkpointAt=40 WHERE composerId=?",
+            (main_id,),
+        )
+        db.execute(
+            "INSERT INTO composerHeaders (composerId,workspaceId,createdAt,lastUpdatedAt,isArchived,isSubagent,recency,checkpointAt,value,subagentTypeName) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (archived_id, old_ws, 11, 21, 1, 0, 31, 41, header_value(archived_id, old_ws, str(folder), "Archived title"), None),
+        )
+        db.execute(
+            "INSERT INTO composerHeaders (composerId,workspaceId,createdAt,lastUpdatedAt,isArchived,isSubagent,recency,checkpointAt,value,subagentTypeName) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (subagent_id, old_ws, 12, 22, 0, 1, 32, 42, header_value(subagent_id, old_ws, str(folder), "Subagent title"), "reviewer"),
+        )
+        db.execute(
+            "INSERT INTO cursorDiskKV (key,value) VALUES (?,?)",
+            (f"composerData:{archived_id}", json.dumps({"root": str(folder), "text": f"historical path {folder}"})),
+        )
+        db.commit()
+        columns = "composerId,createdAt,lastUpdatedAt,isArchived,isSubagent,recency,checkpointAt,subagentTypeName"
+        before = db.execute(f"SELECT {columns} FROM composerHeaders ORDER BY composerId").fetchall()
+        db.close()
+
+        dest = (self.projects_root / "BBB").resolve()
+        self.assertEqual(cr.main(["--from", str(folder), "--to", str(dest), "--yes"]), 0)
+        new_ws = cr.compute_workspace_id(str(dest))
+        db = sqlite3.connect(str(db_path))
+        after = db.execute(f"SELECT {columns} FROM composerHeaders ORDER BY composerId").fetchall()
+        self.assertEqual(after, before)
+        self.assertEqual(
+            db.execute("SELECT COUNT(*) FROM composerHeaders WHERE workspaceId=?", (new_ws,)).fetchone()[0],
+            3,
+        )
+        data = json.loads(db.execute("SELECT value FROM cursorDiskKV WHERE key=?", (f"composerData:{archived_id}",)).fetchone()[0])
+        self.assertEqual(data["root"], str(dest))
+        self.assertEqual(data["text"], f"historical path {folder}")
+        db.close()
+
+    def test_corrupt_global_database_stops_before_moving_project(self) -> None:
+        folder, _old_ws, _cid = self.seed_project("A")
+        (self.user_dir / "globalStorage" / "state.vscdb").write_bytes(b"not a sqlite database")
+        dest = (self.projects_root / "BBB").resolve()
+        code, out = self.run_main(["--from", str(folder), "--to", str(dest), "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("integrity check failed", out)
+        self.assertTrue(folder.exists())
+        self.assertFalse(dest.exists())
+
+    def test_existing_destination_workspace_storage_stops_before_move(self) -> None:
+        folder, old_ws, _cid = self.seed_project("A")
+        dest = (self.projects_root / "BBB").resolve()
+        workspace_id = cr.workspace_id_for(str(dest), cr.birthtime_ms(str(folder)))
+        workspace_dest = self.user_dir / "workspaceStorage" / workspace_id
+        workspace_dest.mkdir()
+        write_json(workspace_dest / "workspace.json", {"folder": cr.to_file_uri(str(dest))})
+        code, out = self.run_main(["--from", str(folder), "--to", str(dest), "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("Destination workspace storage already exists", out)
+        self.assertTrue(folder.exists())
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.composer_workspace("11111111-1111-1111-1111-111111111111"), old_ws)
+
+    def test_sqlite_snapshot_includes_committed_wal_data(self) -> None:
+        db_path = self.user_dir / "globalStorage" / "state.vscdb"
+        writer = sqlite3.connect(str(db_path))
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE wal_probe (value TEXT)")
+        writer.execute("INSERT INTO wal_probe VALUES ('committed-in-wal')")
+        writer.commit()
+        self.assertTrue(Path(str(db_path) + "-wal").exists())
+        snapshot = self.root / "snapshot.vscdb"
+        sqlite_snapshot(db_path, snapshot)
+        snapshot_db = sqlite3.connect(str(snapshot))
+        result = snapshot_db.execute("SELECT value FROM wal_probe").fetchone()
+        snapshot_db.close()
+        self.assertEqual(result[0], "committed-in-wal")
+        writer.close()
 
     def test_destination_exists_is_rejected(self) -> None:
         folder, _old_ws, _cid = self.seed_project("A")
@@ -371,13 +459,14 @@ class CursorMvTest(unittest.TestCase):
         self.assertIn("cursor-mv --continue", out)
         self.assertIn("cursor-mv --restore", out)
 
-    def test_skip_backup_summary_mentions_database_limit(self) -> None:
+    def test_skip_backup_is_rejected_before_mutation(self) -> None:
         folder, _old_ws, _cid = self.seed_project("A")
         dest = (self.projects_root / "BBB").resolve()
         code, out = self.run_main(["--from", str(folder), "--to", str(dest), "--yes", "--skip-backup"])
-        self.assertEqual(code, 0)
-        self.assertIn("will not copy Cursor data first", out)
-        self.assertIn("cannot put the database back", out)
+        self.assertEqual(code, 1)
+        self.assertIn("Strict migration requires a backup", out)
+        self.assertTrue(folder.exists())
+        self.assertFalse(dest.exists())
 
     def test_non_tty_success_logs_stages_without_progress_bar(self) -> None:
         folder, _old_ws, _cid = self.seed_project("A")
@@ -399,17 +488,9 @@ class CursorMvTest(unittest.TestCase):
         self.assertEqual(manifest["stage"], "done")
         self.assertTrue((backup / "globalStorage-state.vscdb").is_file())
         self.assertTrue((backup / "storage.json").is_file())
-
-    def test_skip_backup_keeps_manifest_only(self) -> None:
-        folder, _old_ws, _cid = self.seed_project("A")
-        dest = (self.projects_root / "BBB").resolve()
-        self.assertEqual(cr.main(["--from", str(folder), "--to", str(dest), "--yes", "--skip-backup"]), 0)
-        backup = self.latest_backup()
-        self.assertTrue((backup / "manifest.json").is_file())
-        self.assertFalse((backup / "globalStorage-state.vscdb").exists())
-        manifest = json.loads((backup / "manifest.json").read_text())
-        self.assertTrue(manifest["skip_backup"])
-        self.assertEqual(manifest["artifacts"], [])
+        self.assertFalse((backup / "project-directory").exists())
+        self.assertTrue((backup / f"workspaceStorage-{manifest['old_workspace_id']}").is_dir())
+        self.assertEqual(manifest["verification"]["complete"], True)
 
     def test_unfinished_move_rejects_a_new_from_to(self) -> None:
         folder, _old_ws, _cid = self.seed_project("A")
@@ -451,7 +532,7 @@ class CursorMvTest(unittest.TestCase):
         self.assertEqual(self._interrupt_cross_volume_copy(folder, dest), 1)
         self.assertTrue(folder.exists())
         self.assertFalse(dest.exists())
-        self.assertTrue(cr.staging_path(dest).exists())
+        self.assertFalse(cr.staging_path(dest).exists())
         self.assertEqual(cr.main(["--continue"]), 0)
         self.assertFalse(folder.exists())
         self.assertTrue((dest / "main.py").is_file())
@@ -531,17 +612,20 @@ class CursorMvTest(unittest.TestCase):
         self.assertFalse(dest.exists())
         self.assertEqual(self.composer_workspace(composer_id), old_ws)
 
-    def test_cursor_update_without_backup_refuses_continue_and_restore(self) -> None:
+    def test_skip_backup_cannot_start_or_leave_an_unfinished_move(self) -> None:
         folder, _old_ws, _cid = self.seed_project("A")
         dest = (self.projects_root / "BBB").resolve()
-        with mock.patch("cursor_mv.ops.patch_global_storage", side_effect=KeyboardInterrupt):
-            self.assertEqual(cr.main(["--from", str(folder), "--to", str(dest), "--yes", "--skip-backup"]), 1)
+        code, out = self.run_main(["--from", str(folder), "--to", str(dest), "--yes", "--skip-backup"])
+        self.assertEqual(code, 1)
+        self.assertIn("Strict migration requires a backup", out)
+        self.assertTrue(folder.exists())
+        self.assertFalse(dest.exists())
         code, out = self.run_main(["--continue"])
         self.assertEqual(code, 1)
-        self.assertIn("skip-backup", out)
+        self.assertIn("No backup records", out)
         code, out = self.run_main(["--restore"])
         self.assertEqual(code, 1)
-        self.assertIn("skip-backup", out)
+        self.assertIn("No backup records", out)
 
     def test_backups_lists_records_and_sizes(self) -> None:
         older = self.backup_dir / "cursor-mv-backup-20261011-010000"

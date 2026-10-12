@@ -117,11 +117,12 @@ def cursor_is_running() -> bool:
             ["pgrep", "-x", "Cursor"],
             check=False,
             capture_output=True,
-            text=True,
         )
     except FileNotFoundError:
         return False
-    return result.returncode == 0
+    if result.returncode != 0:
+        return False
+    return True
 
 
 def decode_folder_uri(raw: str) -> str:
@@ -211,6 +212,8 @@ def count_composers(db_path: Path, workspace_id: str | None) -> int:
                 and (item.get("workspaceIdentifier") or {}).get("id") == workspace_id
             )
         return 0
+    except sqlite3.DatabaseError as error:
+        raise RuntimeError(f"SQLite integrity check failed for {db_path}: {error}") from error
     finally:
         db.close()
 

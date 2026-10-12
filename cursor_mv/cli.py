@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--to", dest="to_path", help="Destination folder, including the new name (relative or absolute)")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without writing")
     parser.add_argument("--repair", action="store_true", help="Folder already renamed; only remap Cursor chats")
-    parser.add_argument("--skip-backup", action="store_true", help="Do not copy Cursor data before writing")
+    parser.add_argument("--skip-backup", action="store_true", help="Deprecated; strict migration requires a backup")
     parser.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     parser.add_argument("--continue", dest="do_continue", action="store_true", help="Finish the latest unfinished move")
     parser.add_argument("--restore", dest="do_restore", action="store_true", help="Put the latest unfinished move back")

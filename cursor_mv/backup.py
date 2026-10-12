@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ from cursor_mv.files import copy_path, copy_tree_progress, write_text_atomic
 from cursor_mv.paths import CursorPaths, resolve_abs
 
 BACKUP_PREFIX = "cursor-mv-backup-"
-INCOMPLETE_STAGES = {"backup", "copying", "deleting_source", "cursor_update"}
+INCOMPLETE_STAGES = {"backup", "copying", "project_copied", "deleting_source", "cursor_update"}
 
 
 def backup_if_exists(
@@ -22,15 +24,110 @@ def backup_if_exists(
     name: str,
     progress: ProgressBar | None = None,
     counter: list[int] | None = None,
+    snapshot_databases: bool = False,
 ) -> bool:
     if not src.exists():
         return False
     dest = backup_dir / name
-    if progress is not None:
-        copy_tree_progress(src, dest, progress, counter)
-    else:
-        copy_path(src, dest)
+    copy_cursor_artifact(src, dest, progress, counter, snapshot_databases)
     return True
+
+
+def sqlite_snapshot(source: Path, destination: Path) -> None:
+    """Create a consistent SQLite snapshot, including committed WAL contents."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".partial")
+    if temporary.exists():
+        temporary.unlink()
+    source_db = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+    target_db: sqlite3.Connection | None = None
+    try:
+        source_check = source_db.execute("PRAGMA quick_check").fetchone()
+        if not source_check or source_check[0] != "ok":
+            raise RuntimeError(f"SQLite integrity check failed for {source}: {source_check}")
+        target_db = sqlite3.connect(str(temporary))
+        source_db.backup(target_db, pages=4096, sleep=0.01)
+        target_db.commit()
+        target_check = target_db.execute("PRAGMA quick_check").fetchone()
+        if not target_check or target_check[0] != "ok":
+            raise RuntimeError(f"SQLite snapshot integrity check failed for {source}: {target_check}")
+    except sqlite3.DatabaseError as error:
+        if target_db is not None:
+            target_db.close()
+            target_db = None
+        source_db.close()
+        if temporary.exists():
+            temporary.unlink()
+        raise RuntimeError(f"SQLite integrity check failed for {source}: {error}") from error
+    except Exception:
+        if target_db is not None:
+            target_db.close()
+            target_db = None
+        source_db.close()
+        if temporary.exists():
+            temporary.unlink()
+        raise
+    finally:
+        if target_db is not None:
+            target_db.close()
+        source_db.close()
+    shutil.copystat(source, temporary, follow_symlinks=False)
+    os.replace(temporary, destination)
+
+
+def copy_cursor_artifact(
+    source: Path,
+    destination: Path,
+    progress: ProgressBar | None = None,
+    counter: list[int] | None = None,
+    snapshot_databases: bool = False,
+) -> None:
+    if source.is_dir():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if progress is None:
+            copy_path(source, destination)
+        else:
+            copy_tree_progress(source, destination, progress, counter)
+        databases = source.rglob("*.vscdb") if snapshot_databases else ()
+        for db_path in databases:
+            if db_path.is_symlink():
+                continue
+            target_db = destination / db_path.relative_to(source)
+            sqlite_snapshot(db_path, target_db)
+            for suffix in ("-wal", "-shm"):
+                sidecar = target_db.with_name(target_db.name + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+        return
+    if source.is_symlink():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(os.readlink(source))
+    elif source.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if snapshot_databases and source.name.endswith(".vscdb"):
+            sqlite_snapshot(source, destination)
+        else:
+            shutil.copy2(source, destination)
+    else:
+        raise RuntimeError(f"Unsupported Cursor artifact: {source}")
+    if progress is not None:
+        tally = counter if counter is not None else [0]
+        tally[0] += 1
+        progress.update(tally[0], f"({tally[0]}/{progress.step_total} files)")
+
+
+def verify_sqlite_databases(root: Path) -> None:
+    candidates = [root] if root.is_file() else [path for path in root.rglob("*.vscdb") if path.is_file()]
+    for path in candidates:
+        if not path.name.endswith(".vscdb"):
+            continue
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            result = db.execute("PRAGMA quick_check").fetchone()
+            if not result or result[0] != "ok":
+                raise RuntimeError(f"SQLite integrity check failed for {path}: {result}")
+        finally:
+            db.close()
 
 
 def create_backup_dir(paths: CursorPaths) -> Path:
